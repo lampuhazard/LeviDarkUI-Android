@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Android .mcmod
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-mcmod-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate distribution metadata
+        run: python scripts/validate_distribution.py
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r29
+
+      - name: Configure
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=cmake/android-arm64.toolchain.cmake
+
+      - name: Build
+        run: cmake --build build --verbose
+
+      - name: Package
+        run: |
+          version="$(python -c 'import json; print(json.load(open("manifest.json", encoding="utf-8"))["version"])')"
+          artifact="LeviDarkUI-${version}-arm64-v8a.mcmod"
+          mkdir -p dist
+          python scripts/package_mcmod.py \
+            --manifest manifest.json \
+            --library build/liblevidarkui.so \
+            --icon assets/icon.png \
+            --resource-pack resources/Dark-UI-1.0.0.mcpack \
+            --output "dist/${artifact}"
+          (cd dist && sha256sum "${artifact}" > SHA256SUMS)
+
+      - name: Validate .mcmod
+        run: python scripts/validate_mcmod.py dist/*.mcmod
+
+      - name: Validate release artifacts
+        run: |
+          args=(--dist dist)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          python scripts/validate_distribution.py "${args[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LeviDarkUI-mcmod
+          path: |
+            dist/*.mcmod
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: LeviDarkUI-mcmod
+          path: dist
+
+      - name: Verify tag, metadata, and artifacts
+        run: python scripts/validate_distribution.py --tag "$GITHUB_REF_NAME" --dist dist
+
+      - name: Prepare release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          artifact="LeviDarkUI-${version}-arm64-v8a.mcmod"
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          cp "release-notes/${GITHUB_REF_NAME}.md" "${notes_file}"
+          {
+            printf '\n## Berkas\n\n'
+            printf -- '- `%s` — SHA-256: `%s`\n' "${artifact}" "$(cut -d' ' -f1 dist/SHA256SUMS)"
+            printf '\n## Source code\n\n'
+            printf '[Source code at %s](https://github.com/%s/tree/%s)\n' \
+              "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" "${GITHUB_REF_NAME}"
+          } >> "${notes_file}"
+          echo "NOTES_FILE=${notes_file}" >> "${GITHUB_ENV}"
+
+      - name: Create or resume draft release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            is_draft="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft')"
+            if [[ "${is_draft}" != "true" ]]; then
+              echo "Release ${GITHUB_REF_NAME} is already published; refusing to overwrite" >&2
+              exit 1
+            fi
+            echo "Resuming existing draft release ${GITHUB_REF_NAME}"
+            gh release edit "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "LeviDarkUI ${version}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --draft \
+              --title "LeviDarkUI ${version}" \
+              --notes-file "${NOTES_FILE}"
+          fi
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/*.mcmod dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
+
+      - name: Verify draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          expected_artifact="LeviDarkUI-${version}-arm64-v8a.mcmod"
+          for attempt in 1 2 3 4 5; do
+            gh release view "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json isDraft,assets > draft-release.json
+            if [ "$(grep -Ec '"digest": ?"sha256:' draft-release.json)" -ge 2 ]; then
+              break
+            fi
+            sleep 2
+          done
+          python3 - "${expected_artifact}" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          artifact = sys.argv[1]
+          release = json.loads(pathlib.Path("draft-release.json").read_text(encoding="utf-8"))
+          assert release["isDraft"] is True, "release is not a draft"
+          assets = {asset["name"]: asset for asset in release["assets"]}
+          expected = {artifact, "SHA256SUMS"}
+          assert set(assets) == expected, f"unexpected assets: {sorted(assets)}"
+          for name in sorted(expected):
+              local = pathlib.Path("dist", name)
+              digest = "sha256:" + hashlib.sha256(local.read_bytes()).hexdigest()
+              asset = assets[name]
+              assert asset["size"] == local.stat().st_size, f"size mismatch for {name}"
+              assert asset.get("digest") == digest, f"digest mismatch for {name}: {asset.get('digest')}"
+          print(f"Verified draft assets: {sorted(expected)}")
+          PY
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft=false \
+            --latest
+          gh release view "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --json isDraft,isLatest \
+            | python3 -c 'import json, sys; release = json.load(sys.stdin); assert release["isDraft"] is False and release["isLatest"] is True, release'

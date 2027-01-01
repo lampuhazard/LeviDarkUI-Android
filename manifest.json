@@ -1,0 +1,12 @@
+{
+  "type": "preload-native",
+  "name": "LeviDarkUI",
+  "author": "lampuhazard",
+  "description": "Transforms the default Minecraft Bedrock interface into a dark theme!",
+  "version": "1.0.0",
+  "minecraft_versions": ["1.26.70*", "1.26.71*"],
+  "entry": "liblevidarkui.so",
+  "icon": "icon.png",
+  "overwrite_files": ["icon.png"],
+  "overwrite_folders": ["resources/minecraft_resource_packs"]
+}

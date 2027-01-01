@@ -1,0 +1,11 @@
+{
+  "version": 4,
+  "configurations": [
+    {
+      "name": "Android ARM64",
+      "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+      "intelliSenseMode": "linux-clang-arm64",
+      "cppStandard": "c++20"
+    }
+  ]
+}
