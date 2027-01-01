@@ -192,5 +192,8 @@ jobs:
             --latest
           gh release view "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --json isDraft,isLatest \
-            | python3 -c 'import json, sys; release = json.load(sys.stdin); assert release["isDraft"] is False and release["isLatest"] is True, release'
+            --json isDraft \
+            | python3 -c 'import json, sys; release = json.load(sys.stdin); assert release["isDraft"] is False, release'
+          gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
+            | python3 -c 'import json, sys; release = json.load(sys.stdin); assert release["tag_name"] == sys.argv[1] and release["draft"] is False, release' \
+              "${GITHUB_REF_NAME}"
